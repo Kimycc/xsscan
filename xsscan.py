@@ -318,7 +318,9 @@ class Scanner:
 
     # -- guardrail -----------------------------------------------------------
     def _load_robots(self) -> None:
-        status, _, _, body = self.f.request(self.base.rstrip("/") + "/robots.txt")
+        # robots.txt selalu di root host, bukan di path/query target.
+        split = urllib.parse.urlsplit(self.base)
+        status, _, _, body = self.f.request(f"{split.scheme}://{split.netloc}/robots.txt")
         if status == 200 and body:
             self.robots.parse(body.splitlines())
         else:
