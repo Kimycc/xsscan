@@ -58,6 +58,20 @@ SINKS = [
     r"\$\([^)]*\)\.html\s*\(",
 ]
 
+# Kalau nilai yang masuk sink sudah lewat salah satu ini, temuan diturunkan ke LOW.
+# Bukan jaminan aman (harus dicek manual), tapi mencegah false positive yang berisik.
+SANITIZERS = [
+    r"escapeHtml\s*\(",
+    r"escapeHTML\s*\(",
+    r"htmlEscape\s*\(",
+    r"sanitize\w*\s*\(",
+    r"DOMPurify\s*\.\s*sanitize\s*\(",
+    r"encodeURIComponent\s*\(",
+    r"\.textContent\s*=",
+    r"\.innerText\s*=",
+    r"createTextNode\s*\(",
+]
+
 
 # ----------------------------------------------------------------------------- util
 
@@ -157,10 +171,11 @@ class PageParser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.links: list[str] = []
         self.forms: list[dict] = []
-        self.scripts: list[str] = []
+        self.scripts: list[dict] = []  # {"code": str, "line": int baris awal di HTML}
         self._form: dict | None = None
         self._in_script = False
         self._buf: list[str] = []
+        self._script_line = 0
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
@@ -184,16 +199,19 @@ class PageParser(HTMLParser):
         elif tag == "script":
             self._in_script = True
             self._buf = []
+            self._script_line = self.getpos()[0]
 
     def handle_endtag(self, tag):
         if tag == "script" and self._in_script:
             self._in_script = False
-            self.scripts.append("".join(self._buf))
+            self.scripts.append({"code": "".join(self._buf), "line": max(1, self._script_line)})
         elif tag == "form":
             self._form = None
 
     def handle_data(self, data):
         if self._in_script:
+            if not self._buf:
+                self._script_line = self.getpos()[0]
             self._buf.append(data)
 
 
@@ -219,6 +237,8 @@ class Finding:
     context: str
     detail: str
     evidence: str = ""
+    line: str = ""  # lokasi di source: "baris 886 → 921"
+    hint: str = ""  # cara cek manual (perintah siap tempel)
 
 
 def classify(body: str, token: str) -> tuple[str, set[str], int] | None:
@@ -274,26 +294,53 @@ def assess(ctx: str, raw: set[str]) -> tuple[str, str] | None:
     return None
 
 
-def dom_scan(scripts: list[str], url: str) -> list[Finding]:
+def dom_scan(scripts: list[dict], url: str) -> list[Finding]:
     out: list[Finding] = []
-    for script in scripts:
+    for item in scripts:
+        script = item["code"] if isinstance(item, dict) else item
+        start = item.get("line", 1) if isinstance(item, dict) else 1
         if len(script) < 10:
             continue
-        has_src = [p for p in SOURCES if re.search(p, script)]
-        has_sink = [p for p in SINKS if re.search(p, script)]
-        if has_src and has_sink:
-            out.append(
-                Finding(
-                    kind="dom",
-                    severity="MEDIUM",
-                    method="GET",
-                    url=url,
-                    param="-",
-                    context="inline <script>",
-                    detail=f"source ({has_src[0]}) + sink ({has_sink[0]}) di script yang sama",
-                    evidence=snippet(script, max(0, re.search(has_src[0], script).start())),
-                )
+        src_m = next((re.search(p, script) for p in SOURCES if re.search(p, script)), None)
+        sink_m = next((re.search(p, script) for p in SINKS if re.search(p, script)), None)
+        if not (src_m and sink_m):
+            continue
+
+        src_at, sink_at = src_m.start(), sink_m.start()
+        src_line = start + script[:src_at].count("\n")
+        sink_line = start + script[:sink_at].count("\n")
+
+        # sanitizer yang dipakai di antara titik source dan sink -> kemungkinan besar aman
+        window = script[src_at : sink_at + 240]
+        san = next((p for p in SANITIZERS if re.search(p, window)), None)
+        san_name = re.sub(r"\\s\*\\\(.*$", "", san).replace("\\", "") if san else ""
+
+        if san:
+            severity = "LOW"
+            detail = (
+                f"source ({src_m.re.pattern}) → sink ({sink_m.re.pattern}); "
+                f"tapi ada sanitizer '{san_name}(...)' di jalur yang sama — kemungkinan FALSE POSITIVE"
             )
+            extra = f"\n        cek   : buka baris {src_line}–{sink_line}, pastikan SEMUA cabang memakai {san_name}()"
+        else:
+            severity = "MEDIUM"
+            detail = f"source ({src_m.re.pattern}) + sink ({sink_m.re.pattern}) di script yang sama, tanpa sanitizer terlihat"
+            extra = f"\n        cek   : buka baris {sink_line} — nilai apa yang masuk, dari mana asalnya (user-controlled?)"
+
+        out.append(
+            Finding(
+                kind="dom",
+                severity=severity,
+                method="GET",
+                url=url,
+                param="-",
+                context=f"inline <script> baris {src_line} → {sink_line}",
+                detail=detail,
+                evidence=snippet(script, sink_at),
+                line=f"source: baris {src_line} | sink: baris {sink_line}",
+                hint=f"curl -s {url} | sed -n '{src_line},{sink_line}p'{extra}",
+            )
+        )
     return out
 
 
@@ -573,14 +620,17 @@ def main(argv: list[str] | None = None) -> int:
     findings = sorted(scanner.findings, key=lambda f: (order.get(f.severity, 9), f.kind))
     high = sum(1 for f in findings if f.severity == "HIGH")
     med = sum(1 for f in findings if f.severity == "MEDIUM")
+    low = sum(1 for f in findings if f.severity == "LOW")
 
     if findings:
         for f in findings:
-            tag = C.high("[HIGH]") if f.severity == "HIGH" else C.med("[MED] ")
+            tag = C.high("[HIGH]") if f.severity == "HIGH" else (C.med("[MED] ") if f.severity == "MEDIUM" else C.low("[LOW] "))
             print(f"{tag} {f.kind:<9} {f.method:<4} {f.param:<12} {f.url}")
             print(f"        konteks: {f.context} — {f.detail}")
             if f.evidence:
                 print(C.dim(f"        bukti  : …{f.evidence}…"))
+            if f.hint:
+                print(C.dim(f"        {f.hint}"))
             print()
     else:
         print(C.ok("Tidak ada indikasi XSS dari probe ini."))
@@ -592,7 +642,7 @@ def main(argv: list[str] | None = None) -> int:
         print(C.dim("  mXSS, logika aplikasi). Tetap lakukan review manual."))
 
     print(
-        f"Ringkasan: {len(findings)} temuan ({high} HIGH, {med} MEDIUM) | "
+        f"Ringkasan: {len(findings)} temuan ({high} HIGH, {med} MEDIUM, {low} LOW) | "
         f"{scanner.pages} halaman | {len(scanner.tested)} parameter | "
         f"{fetcher.count} request | {scanner.encoded} refleksi ter-encode (aman)"
     )

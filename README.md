@@ -65,7 +65,7 @@ Kalau `xsscan` malah "command not found":
 | `--no-forms` / `--no-stored` / `--no-dom` | matikan pengujian form / submit probe / analisis DOM |
 | `--json PATH` | simpan laporan JSON |
 
-Exit code: `0` bersih, `1` ada temuan HIGH/MEDIUM (enak untuk CI), `2` gagal/otorisasi ditolak.
+Exit code: `0` bersih atau cuma LOW, `1` ada temuan HIGH/MEDIUM (enak untuk CI), `2` gagal/otorisasi ditolak.
 
 ## Yang dideteksi
 
@@ -75,7 +75,18 @@ Exit code: `0` bersih, `1` ada temuan HIGH/MEDIUM (enak untuk CI), `2` gagal/oto
 | Attribute breakout | konteks atribut ber-quote / tanpa quote |
 | JS string injection | refleksi di dalam blok `<script>` |
 | Stored candidate | submit probe lalu GET ulang; kalau masih muncul → tersimpan |
-| DOM-based (indikasi) | analisis statis: `location.hash/search` + `innerHTML`/`document.write`/`eval` di script yang sama |
+| DOM-based (indikasi) | analisis statis: `location.hash/search` + `innerHTML`/`document.write`/`eval` di script yang sama. Dilaporkan dengan **nomor baris** source → sink + perintah `curl | sed -n` untuk cek manual |
+| Sanitizer-aware | kalau `escapeHtml()`, `DOMPurify.sanitize()`, `textContent` dll. ada di jalur source→sink, temuan diturunkan ke `LOW` dan ditandai "kemungkinan FALSE POSITIVE" — bukan dihapus, karena cabang lain bisa saja lupa escape |
+
+Output temuan selalu menyebut lokasi yang bisa langsung dibuka:
+
+```text
+[LOW]  dom       GET  -            https://contoh.id/
+        konteks: inline <script> baris 886 → 921 — ... ada sanitizer 'escapeHtml(...)'
+        bukti  : …} alertDiv.innerHTML = msg; } } } else {…
+        curl -s https://contoh.id/ | sed -n '886,921p'
+        cek   : buka baris 886–921, pastikan SEMUA cabang memakai escapeHtml()
+```
 
 Klasifikasi konteks memakai posisi token di HTML asli, jadi laporan menyebut **kenapa**
 sebuah titik bahaya (mis. "quote mentah lolos: atribut bisa ditutup lalu disisipi event handler"),
