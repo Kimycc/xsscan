@@ -30,6 +30,9 @@ xsscan -d domain.com          # sesederhana ini; akan minta konfirmasi otorisasi
 xsscan -d https://domain.com --json laporan.json
 xsscan -d 127.0.0.1:8099 --authorized --no-stored
 xsscan -d domain.com --depth 3 --max-pages 60 --delay 0.5
+# area setelah login (stored XSS di dashboard/admin baru kelihatan kalau ada sesi)
+xsscan -d domain.com --cookie 'session=abc123; theme=dark'
+xsscan -d domain.com --header 'X-Internal-Key: rahasia'
 ```
 
 Di skrip/CI (tanpa TTY) flag `--authorized` wajib. Tanpa itu tool menolak jalan.
@@ -43,7 +46,8 @@ di ringkasan > 0. Untuk melihat tool benar-benar bekerja, jalankan lab lokal:
 
 ```bash
 python3 lab/vuln_lab.py 8099 &
-xsscan -d 127.0.0.1:8099 --authorized    # 4 HIGH + 1 MEDIUM, exit 1
+xsscan -d 127.0.0.1:8099 --authorized                       # 6 temuan, exit 1
+xsscan -d 127.0.0.1:8099 --authorized --cookie 'lab_session=1'   # 8 temuan (area login)
 ```
 
 Kalau `xsscan` malah "command not found":
@@ -63,6 +67,9 @@ Kalau `xsscan` malah "command not found":
 | `--max-pages` / `--max-requests` | batas crawl / request (default 25 / 250) |
 | `--delay` | jeda antar request, detik (default 0.25) |
 | `--no-forms` / `--no-stored` / `--no-dom` | matikan pengujian form / submit probe / analisis DOM |
+| `--no-header-tests` | matikan uji refleksi via header (Referer/UA/XFF) |
+| `--cookie 'name=val; ...'` | cookie sesi untuk menjangkau area setelah login |
+| `--header 'Nama: nilai'` | header tambahan di semua request (boleh diulang) |
 | `--json PATH` | simpan laporan JSON |
 
 Exit code: `0` bersih atau cuma LOW, `1` ada temuan HIGH/MEDIUM (enak untuk CI), `2` gagal/otorisasi ditolak.
@@ -75,8 +82,16 @@ Exit code: `0` bersih atau cuma LOW, `1` ada temuan HIGH/MEDIUM (enak untuk CI),
 | Attribute breakout | konteks atribut ber-quote / tanpa quote |
 | JS string injection | refleksi di dalam blok `<script>` |
 | Stored candidate | submit probe lalu GET ulang; kalau masih muncul → tersimpan |
+| Header reflection | `Referer`, `User-Agent`, `X-Forwarded-For`, `X-Forwarded-Host`, `Origin` diisi penanda lalu dicek di body — sumber XSS yang sering terlewat di halaman log/error |
 | DOM-based (indikasi) | analisis statis: `location.hash/search` + `innerHTML`/`document.write`/`eval` di script yang sama. Dilaporkan dengan **nomor baris** source → sink + perintah `curl | sed -n` untuk cek manual |
 | Sanitizer-aware | kalau `escapeHtml()`, `DOMPurify.sanitize()`, `textContent` dll. ada di jalur source→sink, temuan diturunkan ke `LOW` dan ditandai "kemungkinan FALSE POSITIVE" — bukan dihapus, karena cabang lain bisa saja lupa escape |
+
+Sink DOM yang dikenali: `innerHTML`/`outerHTML` (termasuk `+=`), `document.write`, `eval`,
+`new Function`, `insertAdjacentHTML`, `setTimeout("…")`, jQuery `.html/.append/.prepend`,
+React `dangerouslySetInnerHTML`, Vue `v-html`, `iframe.srcdoc`, `javascript:` URL,
+`createContextualFragment`, dan `setAttribute('on*/srcdoc/href/src')`.
+Source: `location.search/hash/href`, `document.URL/referrer`, `window.name`, `document.cookie`,
+`localStorage/sessionStorage`, `event.data` (postMessage), `new URLSearchParams(...)`.
 
 Output temuan selalu menyebut lokasi yang bisa langsung dibuka:
 
@@ -86,6 +101,11 @@ Output temuan selalu menyebut lokasi yang bisa langsung dibuka:
         bukti  : …} alertDiv.innerHTML = msg; } } } else {…
         curl -s https://contoh.id/ | sed -n '886,921p'
         cek   : buka baris 886–921, pastikan SEMUA cabang memakai escapeHtml()
+
+[HIGH] header    GET  Referer      https://contoh.id/header
+        konteks: teks HTML — nilai header Referer dipantulkan mentah — tag HTML mentah diterima di body
+        bukti  : …<p>Referer kamu: xsla0r6o"'<></p>…
+        curl -s -H 'Referer: xs"<>' https://contoh.id/header | grep -n 'xs'
 ```
 
 Klasifikasi konteks memakai posisi token di HTML asli, jadi laporan menyebut **kenapa**
@@ -95,9 +115,14 @@ bukan cuma "reflected".
 ## Batas kejujuran
 
 Scanner otomatis tidak menangkap semuanya: blind XSS (butuh admin panel), mXSS,
-XSS lewat header/JSON/WebSocket, dan bug logika aplikasi tetap perlu review manual.
+JSON/WebSocket body, dan bug logika aplikasi tetap perlu review manual.
 Tool ini juga tidak membuktikan eksploitasi — ia menunjukkan **refleksi yang tidak
 ter-encode di konteks yang bisa diputus**, yang harus kamu konfirmasi di browser.
+
+Catatan soal `--cookie`: scanner ikut crawl halaman yang bisa diakses dengan cookie itu,
+tapi ia **tidak** login otomatis (tidak mengisi form login). Ambil cookie dari browser
+(DevTools → Application → Cookies) setelah login manual. Stored XSS di area login baru
+terlihat kalau cookie-nya memang valid.
 
 ## Uji tool-nya
 

@@ -7,6 +7,9 @@ Sengaja berisi 4 kasus:
   /profile?name= -> refleksi mentah di dalam value="..." (attribute breakout)
   /dom         -> inline JS: location.hash -> innerHTML (DOM-based)
   /safe?q=     -> kontrol negatif, semua di-escape (tidak boleh dilaporkan)
+  /header      -> nilai header Referer dirender mentah (XSS via header)
+  /spa         -> pola React dangerouslySetInnerHTML dari location.search
+  /auth        -> komentar tersimpan, hanya untuk yang punya cookie lab_session=1
 
 Pakai: python3 lab/vuln_lab.py [port]
 """
@@ -17,7 +20,8 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 COMMENTS: list[str] = []
-
+AUTH_COMMENTS: list[str] = []
+AUTH_COOKIE = "lab_session=1"
 PAGE = """<!doctype html>
 <html lang="id"><head><meta charset="utf-8"><title>Lab Rentan</title>
 <style>body{{font-family:system-ui;max-width:40rem;margin:2rem auto}}</style></head>
@@ -32,11 +36,29 @@ PAGE = """<!doctype html>
   <li><a href="/profile?name=budi">/profile</a></li>
   <li><a href="/safe?q=halo">/safe (aman)</a></li>
   <li><a href="/dom">/dom</a></li>
+  <li><a href="/header">/header</a></li>
+  <li><a href="/spa">/spa</a></li>
+  <li><a href="/auth">/auth (butuh cookie)</a></li>
 </ul>
 <h2>Komentar</h2>
 <div id="comments">{comments}</div>
 </body></html>
 """
+
+AUTH_PAGE = """<!doctype html>
+<html lang="id"><head><meta charset="utf-8"><title>Area Login</title></head>
+<body>
+<h1>Area login (cookie lab_session=1)</h1>
+<form method="post" action="/auth-comment">
+  <textarea name="comment" rows="3" cols="40"></textarea><button>Kirim</button>
+</form>
+<div id="auth-comments">{comments}</div>
+</body></html>
+"""
+
+
+def _has_auth(handler) -> bool:
+    return AUTH_COOKIE in (handler.headers.get("Cookie") or "")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -82,6 +104,29 @@ class Handler(BaseHTTPRequestHandler):
                 </script></body></html>""",
             )
 
+        elif parts.path == "/header":
+            referer = self.headers.get("Referer", "")
+            self._send(200, f"<html><body><p>Referer kamu: {referer}</p></body></html>")
+
+        elif parts.path == "/spa":
+            self._send(
+                200,
+                """<html><body><div id="root"></div><script>
+                const params = new URLSearchParams(location.search);
+                const html = params.get('q');
+                ReactDOM.render(React.createElement('div', {dangerouslySetInnerHTML: {__html: html}}), document.getElementById('root'));
+                </script></body></html>""",
+            )
+
+        elif parts.path == "/auth":
+            if not _has_auth(self):
+                self.send_response(302)
+                self.send_header("Location", "/")
+                self.end_headers()
+                return
+            rendered = "".join(f"<p>{c}</p>" for c in AUTH_COMMENTS)
+            self._send(200, AUTH_PAGE.format(comments=rendered))
+
         elif parts.path == "/comment":
             self.send_response(302)
             self.send_header("Location", "/")
@@ -103,6 +148,11 @@ class Handler(BaseHTTPRequestHandler):
             COMMENTS.append(text)
             self.send_response(302)
             self.send_header("Location", "/")
+            self.end_headers()
+        elif self.path == "/auth-comment" and _has_auth(self):
+            AUTH_COMMENTS.append(form.get("comment", [""])[0])
+            self.send_response(302)
+            self.send_header("Location", "/auth")
             self.end_headers()
         else:
             self._send(404, "<html><body>404</body></html>")

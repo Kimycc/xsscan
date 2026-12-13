@@ -4,9 +4,11 @@
 Deteksi:
   * reflected pada query string (GET)
   * reflected pada form (GET & POST)
+  * refleksi nilai header: Referer, User-Agent, X-Forwarded-For, X-Forwarded-Host, Origin
   * breakout konteks: teks HTML, atribut ber-quote / tanpa quote, blok <script>, komentar
   * stored candidate: submit probe lalu GET ulang halaman (perlu verifikasi manual)
-  * indikasi DOM-based XSS dari analisis statis JS (source + sink di satu script)
+  * indikasi DOM-based XSS dari analisis statis JS (source + sink di satu script),
+    termasuk innerHTML/eval/jQuery/React dangerouslySetInnerHTML/Vue v-html/srcdoc
 
 Sifat: non-destruktif. Payload hanya penanda teks + karakter pembatas, tidak mengeksekusi
 JS, tidak mencuri cookie, tidak mengubah data selain satu probe pada form (bisa dimatikan
@@ -16,6 +18,8 @@ Pakai:
     xsscan -d domain.com --authorized
     xsscan -d 127.0.0.1:8099 --authorized --json laporan.json
     xsscan -d https://situskamu.com --authorized --no-stored --max-pages 10
+    xsscan -d domain.com --authorized --cookie 'session=abc'      # area setelah login
+    xsscan -d domain.com --authorized --header 'X-Key: nilai'      # header tambahan
 
 Hanya jalankan pada aset yang kamu miliki atau punya izin tertulis.
 """
@@ -37,25 +41,34 @@ from dataclasses import asdict, dataclass, field
 from html.parser import HTMLParser
 from urllib import robotparser
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 DEFAULT_UA = f"xsscan/{VERSION} (authorised self-assessment)"
 TAIL = "\"'<>"  # karakter pembatas: kalau lolos mentah, konteks bisa di-break
 SKIP_INPUT_TYPES = {"submit", "button", "image", "file", "password", "reset"}
 
 SOURCES = [
-    r"location\.(?:search|hash|href)",
-    r"document\.(?:URL|documentURI|referrer)",
-    r"window\.name",
-    r"document\.cookie",
+    ("location.search/hash/href", r"location\.(?:search|hash|href)"),
+    ("document.URL/referrer", r"document\.(?:URL|documentURI|referrer)"),
+    ("window.name", r"window\.name"),
+    ("document.cookie", r"document\.cookie"),
+    ("localStorage/sessionStorage", r"(?:local|session)Storage"),
+    ("event.data (postMessage)", r"\b(?:event|e|evt)\.data\b"),
+    ("URLSearchParams", r"new\s+URLSearchParams\s*\("),
 ]
 SINKS = [
-    r"\.innerHTML\s*=",
-    r"\.outerHTML\s*=",
-    r"document\.write(?:ln)?\s*\(",
-    r"eval\s*\(",
-    r"insertAdjacentHTML\s*\(",
-    r"set(?:Timeout|Interval)\s*\(\s*[\"']",
-    r"\$\([^)]*\)\.html\s*\(",
+    ("innerHTML/outerHTML", r"\.(?:inner|outer)HTML\s*\+?="),
+    ("document.write", r"document\.write(?:ln)?\s*\("),
+    ("eval", r"\beval\s*\("),
+    ("new Function", r"\bnew\s+Function\s*\("),
+    ("insertAdjacentHTML", r"insertAdjacentHTML\s*\("),
+    ("setTimeout/setInterval(string)", r"set(?:Timeout|Interval)\s*\(\s*[\"']"),
+    ("jQuery .html/.append", r"\$\([^)]*\)\.(?:html|append|prepend|replaceWith)\s*\("),
+    ("React dangerouslySetInnerHTML", r"dangerouslySetInnerHTML"),
+    ("Vue v-html", r"v-html\s*="),
+    ("iframe srcdoc", r"\.srcdoc\s*="),
+    ("javascript: URL", r"\.(?:href|src|action)\s*=\s*[^;]{0,60}?javascript:"),
+    ("createContextualFragment", r"createContextualFragment\s*\("),
+    ("setAttribute(on*/srcdoc/href)", r"setAttribute\s*\(\s*[\"'](?:on\w+|srcdoc|href|src)[\"']"),
 ]
 
 # Kalau nilai yang masuk sink sudah lewat salah satu ini, temuan diturunkan ke LOW.
@@ -128,15 +141,30 @@ class Budget(Exception):
 
 
 class Fetcher:
-    def __init__(self, delay: float, timeout: float, max_requests: int):
+    def __init__(
+        self,
+        delay: float,
+        timeout: float,
+        max_requests: int,
+        headers: dict[str, str] | None = None,
+        cookie: str = "",
+    ):
         self.delay = delay
         self.timeout = timeout
         self.max_requests = max_requests
+        self.headers = headers or {}
+        self.cookie = cookie
         self.count = 0
         self.jar = http.cookiejar.CookieJar()
         self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
 
-    def request(self, url: str, data: dict[str, str] | None = None, method: str | None = None):
+    def request(
+        self,
+        url: str,
+        data: dict[str, str] | None = None,
+        method: str | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ):
         if self.count >= self.max_requests:
             raise Budget(f"batas {self.max_requests} request tercapai")
         if self.delay > 0:
@@ -149,6 +177,12 @@ class Fetcher:
         req.add_header("Accept", "text/html,application/xhtml+xml")
         if body_bytes is not None:
             req.add_header("Content-Type", "application/x-www-form-urlencoded")
+        if self.cookie:
+            req.add_header("Cookie", self.cookie)
+        for key, value in self.headers.items():
+            req.add_header(key, value)
+        for key, value in (extra_headers or {}).items():
+            req.add_header(key, value)
 
         try:
             with self.opener.open(req, timeout=self.timeout) as resp:
@@ -301,11 +335,13 @@ def dom_scan(scripts: list[dict], url: str) -> list[Finding]:
         start = item.get("line", 1) if isinstance(item, dict) else 1
         if len(script) < 10:
             continue
-        src_m = next((re.search(p, script) for p in SOURCES if re.search(p, script)), None)
-        sink_m = next((re.search(p, script) for p in SINKS if re.search(p, script)), None)
-        if not (src_m and sink_m):
+        src = next(((lbl, m) for lbl, pat in SOURCES if (m := re.search(pat, script))), None)
+        sink = next(((lbl, m) for lbl, pat in SINKS if (m := re.search(pat, script))), None)
+        if not (src and sink):
             continue
 
+        src_lbl, src_m = src
+        sink_lbl, sink_m = sink
         src_at, sink_at = src_m.start(), sink_m.start()
         src_line = start + script[:src_at].count("\n")
         sink_line = start + script[:sink_at].count("\n")
@@ -318,13 +354,13 @@ def dom_scan(scripts: list[dict], url: str) -> list[Finding]:
         if san:
             severity = "LOW"
             detail = (
-                f"source ({src_m.re.pattern}) → sink ({sink_m.re.pattern}); "
+                f"source ({src_lbl}) → sink ({sink_lbl}); "
                 f"tapi ada sanitizer '{san_name}(...)' di jalur yang sama — kemungkinan FALSE POSITIVE"
             )
             extra = f"\n        cek   : buka baris {src_line}–{sink_line}, pastikan SEMUA cabang memakai {san_name}()"
         else:
             severity = "MEDIUM"
-            detail = f"source ({src_m.re.pattern}) + sink ({sink_m.re.pattern}) di script yang sama, tanpa sanitizer terlihat"
+            detail = f"source ({src_lbl}) + sink ({sink_lbl}) di script yang sama, tanpa sanitizer terlihat"
             extra = f"\n        cek   : buka baris {sink_line} — nilai apa yang masuk, dari mana asalnya (user-controlled?)"
 
         out.append(
@@ -344,6 +380,10 @@ def dom_scan(scripts: list[dict], url: str) -> list[Finding]:
     return out
 
 
+HEADER_TESTS = ["Referer", "User-Agent", "X-Forwarded-For", "X-Forwarded-Host", "Origin"]
+SAMPLE_PAGES = 8  # berapa halaman yang ikut diuji refleksi header (5 header x N halaman)
+
+
 # ------------------------------------------------------------------------- scanner
 
 
@@ -359,6 +399,7 @@ class Scanner:
         self.pages = 0
         self.encoded = 0
         self.skipped_robots = 0
+        self.sample_pages: list[str] = []
         self.errors: list[str] = []
         self.robots = robotparser.RobotFileParser()
         self._load_robots()
@@ -440,7 +481,8 @@ class Scanner:
         )
 
         if method == "POST" and form is not None and self.args.stored:
-            self.check_stored(url, param, token)
+            # cek di URL hasil redirect (bukan response POST / action mentah)
+            self.check_stored(final, param, token)
 
     def check_stored(self, action_url: str, param: str, token: str) -> None:
         """GET ulang halaman setelah submit: kalau token masih ada, kemungkinan tersimpan."""
@@ -482,6 +524,8 @@ class Scanner:
             if "html" not in ctype.lower() and body[:200].lstrip()[:1] not in ("<", ""):
                 continue
             self.pages += 1
+            if len(self.sample_pages) < SAMPLE_PAGES:
+                self.sample_pages.append(final)
 
             page = parse_page(body)
 
@@ -507,6 +551,44 @@ class Scanner:
                     absolute = urllib.parse.urljoin(final, href)
                     if same_host(absolute, self.base) and absolute not in self.visited:
                         queue.append((absolute, depth + 1))
+
+        self.header_scan()
+
+    def header_scan(self) -> None:
+        """Uji refleksi nilai header (Referer/UA/XFF) di body — sumber XSS yang sering terlewat."""
+        if not self.args.header_tests:
+            return
+        for page_url in self.sample_pages:
+            for header in HEADER_TESTS:
+                token = rand_token()
+                try:
+                    status, _, _, body = self.f.request(page_url, extra_headers={header: token + TAIL})
+                except Budget:
+                    return
+                if status == 0 or not body:
+                    continue
+                hit = classify(body, token)
+                if hit is None:
+                    continue
+                ctx, raw, idx = hit
+                verdict = assess(ctx, raw)
+                if verdict is None:
+                    self.encoded += 1
+                    continue
+                severity, detail = verdict
+                self.add(
+                    Finding(
+                        kind="header",
+                        severity=severity,
+                        method="GET",
+                        url=page_url,
+                        param=header,
+                        context=ctx,
+                        detail=f"nilai header {header} dipantulkan mentah — {detail}",
+                        evidence=snippet(body, idx),
+                        hint=f"curl -s -H '{header}: xs\"<>' {page_url} | grep -n 'xs'",
+                    )
+                )
 
     def scan_forms(self, page: PageParser, page_url: str) -> None:
         for form in page.forms:
@@ -563,6 +645,19 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-forms", action="store_true", help="lewati pengujian form")
     ap.add_argument("--no-stored", action="store_true", help="jangan submit probe (tanpa cek stored)")
     ap.add_argument("--no-dom", action="store_true", help="lewati analisis statis DOM XSS")
+    ap.add_argument("--no-header-tests", action="store_true", help="lewati uji refleksi via header")
+    ap.add_argument(
+        "--cookie",
+        default="",
+        help="cookie sesi, mis. 'session=abc; theme=dark' — untuk scan area setelah login",
+    )
+    ap.add_argument(
+        "--header",
+        action="append",
+        default=[],
+        metavar="'Nama: nilai'",
+        help="header tambahan di semua request (boleh diulang)",
+    )
     ap.add_argument("--json", metavar="PATH", help="simpan laporan JSON")
     ap.add_argument("--version", action="version", version=f"xsscan {VERSION}")
     args = ap.parse_args(argv)
@@ -570,6 +665,15 @@ def main(argv: list[str] | None = None) -> int:
     args.forms = not args.no_forms
     args.stored = not args.no_stored
     args.dom = not args.no_dom
+    args.header_tests = not args.no_header_tests
+
+    extra_headers: dict[str, str] = {}
+    for raw in args.header:
+        if ":" not in raw:
+            ap.error(f"--header harus berformat 'Nama: nilai', dapat: {raw!r}")
+        name, _, value = raw.partition(":")
+        extra_headers[name.strip()] = value.strip()
+    args.extra_headers = extra_headers
 
     if not args.authorized:
         if not sys.stdin.isatty():
@@ -591,10 +695,21 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     base = normalise(args.domain, args.scheme)
-    fetcher = Fetcher(args.delay, args.timeout, args.max_requests)
+    fetcher = Fetcher(
+        args.delay,
+        args.timeout,
+        args.max_requests,
+        headers=args.extra_headers,
+        cookie=args.cookie,
+    )
 
     print(C.dim(f"xsscan {VERSION} — target {base}"))
-    print(C.dim("mode non-destruktif: probe penanda, tanpa eksekusi JS, tanpa pencurian cookie\n"))
+    print(C.dim("mode non-destruktif: probe penanda, tanpa eksekusi JS, tanpa pencurian cookie"))
+    if args.cookie:
+        print(C.dim(f"cookie sesi aktif ({len(args.cookie)} chars) — mencakup area setelah login"))
+    if args.extra_headers:
+        print(C.dim(f"header tambahan: {', '.join(args.extra_headers)}"))
+    print()
 
     scanner = Scanner(fetcher, base, args)
     started = time.strftime("%Y-%m-%d %H:%M:%S")
