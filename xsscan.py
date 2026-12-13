@@ -584,6 +584,10 @@ def main(argv: list[str] | None = None) -> int:
             print()
     else:
         print(C.ok("Tidak ada indikasi XSS dari probe ini."))
+        if not scanner.tested:
+            print(C.dim("  Catatan: target ini tidak punya parameter URL atau form untuk diuji,"))
+            print(C.dim("  jadi hasil bersih di sini berarti 'tidak ada yang bisa disuntik' —"))
+            print(C.dim("  bukan bukti aplikasinya aman. Coba target dengan ?id= atau sebuah form."))
         print(C.dim("  Catatan: scanner otomatis tidak menangkap semua kasus (blind XSS,"))
         print(C.dim("  mXSS, logika aplikasi). Tetap lakukan review manual."))
 

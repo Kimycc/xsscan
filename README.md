@@ -8,7 +8,9 @@ pada form (bisa dimatikan).
 ## Pasang
 
 ```bash
-ln -sf /root/xsscan/xsscan.py /root/.local/bin/xsscan
+ln -sf /root/xsscan/xsscan.py /usr/local/bin/xsscan   # semua shell/user
+ln -sf /root/xsscan/xsscan.py ~/.local/bin/xsscan     # atau cuma untuk kamu
+chmod 755 /root/xsscan/xsscan.py                      # harus bisa dibaca non-root
 ```
 
 Tidak butuh dependensi — Python 3.10+ stdlib saja.
@@ -23,6 +25,21 @@ xsscan -d domain.com --depth 3 --max-pages 60 --delay 0.5
 ```
 
 Di skrip/CI (tanpa TTY) flag `--authorized` wajib. Tanpa itu tool menolak jalan.
+
+## Kalau hasilnya kosong
+
+`xsscan -d example.com` memang melaporkan 0 temuan — bukan karena tool-nya rusak, tapi
+karena example.com halaman statis tanpa parameter URL dan tanpa form. Tidak ada titik
+suntik yang bisa diuji. Hasil bersih hanya berarti sesuatu kalau jumlah **parameter**
+di ringkasan > 0. Untuk melihat tool benar-benar bekerja, jalankan lab lokal:
+
+```bash
+python3 lab/vuln_lab.py 8099 &
+xsscan -d 127.0.0.1:8099 --authorized    # 4 HIGH + 1 MEDIUM, exit 1
+```
+
+Kalau `xsscan` malah "command not found", PATH shell-mu tidak memuat `~/.local/bin` —
+pakai symlink `/usr/local/bin` di atas, atau panggil `/root/xsscan/xsscan.py` langsung.
 
 | Flag | Arti |
 | --- | --- |
