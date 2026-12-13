@@ -10,6 +10,7 @@ Sengaja berisi 4 kasus:
   /header      -> nilai header Referer dirender mentah (XSS via header)
   /spa         -> pola React dangerouslySetInnerHTML dari location.search
   /auth        -> komentar tersimpan, hanya untuk yang punya cookie lab_session=1
+  /private     -> ada di robots.txt (Disallow) — scanner harus melewatinya
 
 Pakai: python3 lab/vuln_lab.py [port]
 """
@@ -39,6 +40,7 @@ PAGE = """<!doctype html>
   <li><a href="/header">/header</a></li>
   <li><a href="/spa">/spa</a></li>
   <li><a href="/auth">/auth (butuh cookie)</a></li>
+  <li><a href="/private">/private (dilarang robots.txt)</a></li>
 </ul>
 <h2>Komentar</h2>
 <div id="comments">{comments}</div>
@@ -132,8 +134,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Location", "/")
             self.end_headers()
 
+        elif parts.path == "/private":
+            q = query.get("q", [""])[0]
+            self._send(200, f"<html><body><p>privat: {q}</p></body></html>")
+
         elif parts.path == "/robots.txt":
-            self._send(404, "not found", "text/plain")
+            self._send(200, "User-agent: *\nDisallow: /private\n", "text/plain")
 
         else:
             self._send(404, "<html><body>404</body></html>")

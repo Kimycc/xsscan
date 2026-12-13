@@ -127,9 +127,22 @@ terlihat kalau cookie-nya memang valid.
 ## Uji tool-nya
 
 ```bash
-./selftest.sh          # nyalakan lab rentan lokal, scan, cek hasilnya
+./verify.sh            # SEMUA: deteksi (11 cek) + guardrail & kontrak (11 cek), exit 0/1
+./selftest.sh          # hanya deteksi: nyalakan lab rentan lokal, scan, assert JSON
 python3 lab/vuln_lab.py 8099   # jalankan lab manual untuk eksperimen
 ```
+
+`verify.sh` adalah bukti yang bisa diulang kapan saja. Yang diperiksa:
+
+- **deteksi** (lewat `selftest.sh`): reflected teks/atribut/POST, stored, DOM `innerHTML`,
+  sink React `dangerouslySetInnerHTML`, refleksi header `Referer`, kontrol negatif `/safe`,
+  area `/auth` tak terlihat tanpa cookie dan terbuka dengan `--cookie`
+- **guardrail**: tanpa `--authorized` di non-TTY → exit 2; target mati → exit 2;
+  `--header` salah format → exit 2; `robots.txt` `Disallow: /private` dipatuhi
+- **kontrak output**: exit code 1 saat ada temuan, semua field finding lengkap
+  (`kind/severity/method/url/param/context/detail/evidence/line/hint`), finding DOM
+  selalu punya nomor baris + perintah `curl | sed -n`, tidak ada duplikat, dan flag
+  `--no-dom/--no-stored/--no-header-tests` benar-benar mematikan bagiannya
 
 `lab/vuln_lab.py` hanya listen di 127.0.0.1 dan sengaja rentan — jangan di-deploy.
 
