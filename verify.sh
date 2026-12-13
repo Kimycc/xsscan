@@ -34,9 +34,10 @@ lab = subprocess.Popen(
 tmp = tempfile.mkdtemp(prefix="xsscan-verify-")
 
 
-def run(args, stdin=subprocess.DEVNULL):
+def run(args, stdin=subprocess.DEVNULL, env=None):
     return subprocess.run([PY_BIN, os.path.join(ROOT, "xsscan.py"), *args],
-                          capture_output=True, text=True, stdin=stdin, timeout=240)
+                          capture_output=True, text=True, stdin=stdin, timeout=240,
+                          env={**os.environ, **(env or {})})
 
 
 try:
@@ -73,6 +74,29 @@ try:
     dom = [f for f in findings if f["kind"] == "dom"]
     dupes = len(findings) - len({(f["kind"], f["url"], f["param"], f["severity"]) for f in findings})
 
+    # --- sumber cookie: --cookie-file (teks & Netscape), env, prioritas, error ---
+    ck_plain = os.path.join(tmp, "cookie.txt")
+    ck_net = os.path.join(tmp, "cookie.netscape")
+    ck_empty = os.path.join(tmp, "cookie.kosong")
+    open(ck_plain, "w").write("lab_session=1\n")
+    open(ck_net, "w").write(
+        "# Netscape HTTP Cookie File\n"
+        "127.0.0.1\tFALSE\t/\tFALSE\t0\tlab_session\t1\n"
+    )
+    open(ck_empty, "w").write("\n# cuma komentar\n")
+
+    def reaches_auth(res):
+        return res.returncode == 1 and "/auth" in res.stdout + ""
+
+    d = ["--authorized", "--delay", "0", "--no-stored"]
+    r_file = run(["-d", base, *d, "--cookie-file", ck_plain], env={"XSSCAN_COOKIE": ""})
+    r_net = run(["-d", base, *d, "--cookie-file", ck_net], env={"XSSCAN_COOKIE": ""})
+    r_env = run(["-d", base, *d], env={"XSSCAN_COOKIE": "lab_session=1"})
+    r_prec = run(["-d", base, *d, "--cookie", "lab_session=0"], env={"XSSCAN_COOKIE": "lab_session=1"})
+    r_miss = run(["-d", base, *d, "--cookie-file", os.path.join(tmp, "tidak-ada.txt")])
+    r_empty = run(["-d", base, *d, "--cookie-file", ck_empty])
+    r_cli = run(["-d", base, *d, "--cookie", "lab_session=1"])
+
     checks = [
         ("tanpa --authorized di non-TTY -> exit 2", refused.returncode == 2),
         ("target tak terjangkau -> exit 2 (bukan crash)", dead_target.returncode == 2),
@@ -91,6 +115,14 @@ try:
          not any(f["kind"] in ("dom", "stored", "header") for f in off_findings)),
         ("stats konsisten (requests > pages, params >= 1)",
          data["stats"]["requests"] > data["stats"]["pages"] and data["stats"]["params_tested"] >= 1),
+        ("--cookie-file (teks) membuka /auth", reaches_auth(r_file)),
+        ("--cookie-file (format Netscape) membuka /auth", reaches_auth(r_net)),
+        ("$XSSCAN_COOKIE membuka /auth", reaches_auth(r_env)),
+        ("--cookie menang atas $XSSCAN_COOKIE", not reaches_auth(r_prec)),
+        ("cookie-file tidak ada -> exit 2", r_miss.returncode == 2),
+        ("cookie-file tanpa pasangan -> exit 2", r_empty.returncode == 2),
+        ("nilai cookie tidak pernah dicetak ke stdout",
+         all("lab_session=1" not in res.stdout for res in (full, r_cli, r_file, r_net, r_env))),
     ]
 
     for name, ok in checks:

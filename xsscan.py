@@ -19,6 +19,8 @@ Pakai:
     xsscan -d 127.0.0.1:8099 --authorized --json laporan.json
     xsscan -d https://situskamu.com --authorized --no-stored --max-pages 10
     xsscan -d domain.com --authorized --cookie 'session=abc'      # area setelah login
+    xsscan -d domain.com --authorized --cookie-file ~/.xs-cookie  # cookie dari file (aman)
+    XSSCAN_COOKIE='session=abc' xsscan -d domain.com --authorized # via environment
     xsscan -d domain.com --authorized --header 'X-Key: nilai'      # header tambahan
 
 Hanya jalankan pada aset yang kamu miliki atau punya izin tertulis.
@@ -29,6 +31,7 @@ from __future__ import annotations
 import argparse
 import http.cookiejar
 import json
+import os
 import random
 import re
 import string
@@ -41,7 +44,7 @@ from dataclasses import asdict, dataclass, field
 from html.parser import HTMLParser
 from urllib import robotparser
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 DEFAULT_UA = f"xsscan/{VERSION} (authorised self-assessment)"
 TAIL = "\"'<>"  # karakter pembatas: kalau lolos mentah, konteks bisa di-break
 SKIP_INPUT_TYPES = {"submit", "button", "image", "file", "password", "reset"}
@@ -629,6 +632,73 @@ def normalise(raw: str, scheme: str) -> str:
     return urllib.parse.urlunsplit((split.scheme, split.netloc, path or "/", split.query, ""))
 
 
+COOKIE_ENV = "XSSCAN_COOKIE"
+COOKIE_FILE_ENV = "XSSCAN_COOKIE_FILE"
+
+
+def parse_cookie_file(path: str) -> str:
+    """Baca cookie dari file. Dukung dua format:
+    - teks biasa: 'a=1; b=2' (atau dengan prefix 'Cookie:')
+    - Netscape cookie file (export browser / `curl -c`), baris tab-separated:
+      domain  flag  path  secure  expiry  name  value
+    Baris '#' diabaikan. Kalau dua-duanya ada, digabung jadi satu header.
+    """
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        raw = fh.read()
+
+    pairs: list[str] = []
+    plain: list[str] = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            # komentar / header Netscape; baris '#HttpOnly_' tetap data
+            if not line.startswith("#HttpOnly_"):
+                continue
+            line = line[len("#HttpOnly_"):]
+        fields = line.split("\t")
+        if len(fields) >= 7:
+            name, value = fields[-2].strip(), fields[-1].strip()
+            if name:
+                pairs.append(f"{name}={value}")
+        else:
+            plain.append(line)
+
+    text = " ".join(plain) if plain else ""
+    if text.lower().startswith("cookie:"):
+        text = text[len("cookie:"):].strip()
+    pieces = [p.strip().rstrip(";") for p in text.split(";") if p.strip()] + pairs
+    return "; ".join(pieces)
+
+
+def resolve_cookie(args) -> tuple[str, str]:
+    """Tentukan cookie yang dipakai. Urutan prioritas (yang pertama menang):
+    --cookie  >  --cookie-file / $XSSCAN_COOKIE_FILE  >  $XSSCAN_COOKIE
+    Kembalikan (nilai, label sumber). Keluar exit 2 kalau file tidak terbaca.
+    """
+    if args.cookie:
+        return args.cookie.strip(), "--cookie"
+
+    path = args.cookie_file or os.environ.get(COOKIE_FILE_ENV, "")
+    if path:
+        try:
+            value = parse_cookie_file(path)
+        except OSError as exc:
+            print(C.med(f"Gagal baca cookie file: {exc}"), file=sys.stderr)
+            print("  Isi file dengan 'nama=nilai; nama2=nilai2' atau export Netscape.", file=sys.stderr)
+            raise SystemExit(2)
+        if not value:
+            print(C.med(f"Cookie file kosong / tidak berisi pasangan nama=nilai: {path}"), file=sys.stderr)
+            raise SystemExit(2)
+        return value, path
+
+    env = os.environ.get(COOKIE_ENV, "").strip()
+    if env:
+        return env, f"${COOKIE_ENV}"
+    return "", ""
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="xsscan",
@@ -649,7 +719,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--cookie",
         default="",
-        help="cookie sesi, mis. 'session=abc; theme=dark' — untuk scan area setelah login",
+        help="cookie sesi, mis. 'session=abc; theme=dark' — untuk scan area setelah login "
+        "(terlihat di shell history; lebih aman pakai --cookie-file atau $XSSCAN_COOKIE)",
+    )
+    ap.add_argument(
+        "--cookie-file",
+        metavar="PATH",
+        help="file berisi cookie: teks 'a=1; b=2', format Netscape (export browser/curl), "
+        "atau $XSSCAN_COOKIE_FILE",
     )
     ap.add_argument(
         "--header",
@@ -674,6 +751,8 @@ def main(argv: list[str] | None = None) -> int:
         name, _, value = raw.partition(":")
         extra_headers[name.strip()] = value.strip()
     args.extra_headers = extra_headers
+    cookie, cookie_src = resolve_cookie(args)
+    args.cookie = cookie
 
     if not args.authorized:
         if not sys.stdin.isatty():
@@ -705,8 +784,16 @@ def main(argv: list[str] | None = None) -> int:
 
     print(C.dim(f"xsscan {VERSION} — target {base}"))
     print(C.dim("mode non-destruktif: probe penanda, tanpa eksekusi JS, tanpa pencurian cookie"))
-    if args.cookie:
-        print(C.dim(f"cookie sesi aktif ({len(args.cookie)} chars) — mencakup area setelah login"))
+    if cookie_src:
+        jumlah = len([p for p in cookie.split(";") if "=" in p])
+        print(C.dim(f"cookie: {jumlah} pasangan dari {cookie_src} (nilai tidak ditampilkan)"))
+        if cookie_src == "--cookie":
+            print(
+                C.dim(
+                    "  tips: cookie di argumen CLI ikut tercatat di shell history; "
+                    "pakai --cookie-file atau $XSSCAN_COOKIE kalau mau lebih aman"
+                )
+            )
     if args.extra_headers:
         print(C.dim(f"header tambahan: {', '.join(args.extra_headers)}"))
     print()

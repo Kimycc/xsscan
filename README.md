@@ -69,6 +69,7 @@ Kalau `xsscan` malah "command not found":
 | `--no-forms` / `--no-stored` / `--no-dom` | matikan pengujian form / submit probe / analisis DOM |
 | `--no-header-tests` | matikan uji refleksi via header (Referer/UA/XFF) |
 | `--cookie 'name=val; ...'` | cookie sesi untuk menjangkau area setelah login |
+| `--cookie-file PATH` | baca cookie dari file (teks `a=1; b=2` atau export Netscape browser/curl) |
 | `--header 'Nama: nilai'` | header tambahan di semua request (boleh diulang) |
 | `--json PATH` | simpan laporan JSON |
 
@@ -124,10 +125,34 @@ tapi ia **tidak** login otomatis (tidak mengisi form login). Ambil cookie dari b
 (DevTools → Application → Cookies) setelah login manual. Stored XSS di area login baru
 terlihat kalau cookie-nya memang valid.
 
+Cookie bisa dikasih lewat tiga cara, urutan prioritasnya:
+
+```bash
+# 1. argumen (paling cepat, tapi tercatat di shell history)
+xsscan -d domain.com --authorized --cookie 'session=abc; csrftoken=xyz'
+
+# 2. file — aman dari history, cocok untuk cookie panjang
+printf 'session=abc; csrftoken=xyz\n' > ~/.xs-cookie && chmod 600 ~/.xs-cookie
+xsscan -d domain.com --authorized --cookie-file ~/.xs-cookie
+
+# 2b. file hasil export browser/curl (format Netscape) juga langsung kebaca
+curl -s -c ~/.xs-cookie https://domain.com/login   # setelah login manual
+xsscan -d domain.com --authorized --cookie-file ~/.xs-cookie
+
+# 3. environment variable (paling aman untuk CI/script)
+XSSCAN_COOKIE='session=abc' xsscan -d domain.com --authorized
+XSSCAN_COOKIE_FILE=~/.xs-cookie xsscan -d domain.com --authorized
+```
+
+Prioritas: `--cookie` > `--cookie-file`/`$XSSCAN_COOKIE_FILE` > `$XSSCAN_COOKIE`.
+Nilai cookie **tidak pernah** dicetak ke layar atau ke laporan JSON; tool hanya
+melaporkan jumlah pasangan dan dari mana asalnya. File yang tidak ada atau tidak berisi
+`nama=nilai` langsung ditolak dengan exit 2 sebelum ada request dikirim.
+
 ## Uji tool-nya
 
 ```bash
-./verify.sh            # SEMUA: deteksi (11 cek) + guardrail & kontrak (11 cek), exit 0/1
+./verify.sh            # SEMUA: deteksi (11 cek) + guardrail & kontrak (18 cek), exit 0/1
 ./selftest.sh          # hanya deteksi: nyalakan lab rentan lokal, scan, assert JSON
 python3 lab/vuln_lab.py 8099   # jalankan lab manual untuk eksperimen
 ```
@@ -138,7 +163,10 @@ python3 lab/vuln_lab.py 8099   # jalankan lab manual untuk eksperimen
   sink React `dangerouslySetInnerHTML`, refleksi header `Referer`, kontrol negatif `/safe`,
   area `/auth` tak terlihat tanpa cookie dan terbuka dengan `--cookie`
 - **guardrail**: tanpa `--authorized` di non-TTY → exit 2; target mati → exit 2;
-  `--header` salah format → exit 2; `robots.txt` `Disallow: /private` dipatuhi
+  `--header` salah format → exit 2; `robots.txt` `Disallow: /private` dipatuhi;
+  cookie dari `--cookie-file` (teks & Netscape), `$XSSCAN_COOKIE`, `$XSSCAN_COOKIE_FILE`
+  semuanya membuka `/auth`; prioritas `--cookie` menang; file hilang/kosong → exit 2;
+  nilai cookie tidak pernah muncul di stdout
 - **kontrak output**: exit code 1 saat ada temuan, semua field finding lengkap
   (`kind/severity/method/url/param/context/detail/evidence/line/hint`), finding DOM
   selalu punya nomor baris + perintah `curl | sed -n`, tidak ada duplikat, dan flag
