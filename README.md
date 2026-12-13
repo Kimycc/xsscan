@@ -8,9 +8,13 @@ pada form (bisa dimatikan).
 ## Pasang
 
 ```bash
-ln -sf /root/xsscan/xsscan.py /usr/local/bin/xsscan   # semua shell/user
-ln -sf /root/xsscan/xsscan.py ~/.local/bin/xsscan     # atau cuma untuk kamu
+# pasang di dua direktori PATH umum, plus alias pendek `xss`
+for d in /usr/local/bin /usr/bin; do
+  ln -sf /root/xsscan/xsscan.py "$d/xsscan"
+  ln -sf /root/xsscan/xsscan.py "$d/xss"
+done
 chmod 755 /root/xsscan/xsscan.py                      # harus bisa dibaca non-root
+hash -r                                               # buang cache command di shell lama
 ```
 
 Tidak butuh dependensi — Python 3.10+ stdlib saja.
