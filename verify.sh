@@ -14,6 +14,7 @@ echo "== 2/2  guardrail & kontrak (lab port $PORT) =="
 python3 - "$PORT" <<'PY'
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -97,6 +98,18 @@ try:
     r_empty = run(["-d", base, *d, "--cookie-file", ck_empty])
     r_cli = run(["-d", base, *d, "--cookie", "lab_session=1"])
 
+    # --- batch runner: scan.sh ---
+    scan_out = os.path.join(tmp, "scan-out")
+    r_scan = subprocess.run(["bash", os.path.join(ROOT, "scan.sh"), base, "--quick",
+                             "--delay", "0", "--out", scan_out],
+                            capture_output=True, text=True, timeout=300,
+                            env={**os.environ, "XSSCAN_COOKIE": ""})
+    summaries = [os.path.join(root, "summary.txt")
+                 for root, _, files in os.walk(scan_out) if "summary.txt" in files]
+    r_scan_dead = subprocess.run(["bash", os.path.join(ROOT, "scan.sh"), f"127.0.0.1:{dead}",
+                                  "--quick", "--delay", "0", "--out", os.path.join(tmp, "scan-dead")],
+                                 capture_output=True, text=True, timeout=120)
+
     checks = [
         ("tanpa --authorized di non-TTY -> exit 2", refused.returncode == 2),
         ("target tak terjangkau -> exit 2 (bukan crash)", dead_target.returncode == 2),
@@ -123,6 +136,11 @@ try:
         ("cookie-file tanpa pasangan -> exit 2", r_empty.returncode == 2),
         ("nilai cookie tidak pernah dicetak ke stdout",
          all("lab_session=1" not in res.stdout for res in (full, r_cli, r_file, r_net, r_env))),
+        ("scan.sh --quick jalan & exit 1 (lab ada HIGH)", r_scan.returncode == 1),
+        ("scan.sh menulis summary.txt + ringkasan",
+         bool(summaries) and "RINGKASAN" in open(summaries[0], encoding="utf-8").read()),
+        ("scan.sh target mati -> exit 2 + saran manual",
+         r_scan_dead.returncode == 2 and "jalankan manual" in r_scan_dead.stderr),
     ]
 
     for name, ok in checks:
@@ -137,9 +155,7 @@ finally:
         lab.wait(timeout=5)
     except Exception:
         lab.kill()
-    for name in os.listdir(tmp):
-        os.unlink(os.path.join(tmp, name))
-    os.rmdir(tmp)
+    shutil.rmtree(tmp, ignore_errors=True)
 PY
 status=$?
 

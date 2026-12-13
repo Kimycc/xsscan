@@ -37,6 +37,34 @@ xsscan -d domain.com --header 'X-Internal-Key: rahasia'
 
 Di skrip/CI (tanpa TTY) flag `--authorized` wajib. Tanpa itu tool menolak jalan.
 
+## Batch: satu perintah, banyak run
+
+Kalau nggak mau ngetik flag panjang tiap kali, pakai `scan.sh` (atau `xsscan-batch` kalau
+sudah di-install). Dia menjalankan beberapa kombinasi aman, menyimpan laporan per-target,
+lalu meringkas temuan yang sama antar-run jadi satu baris:
+
+```bash
+./scan.sh domain.com                        # 3 run: baseline, deep, GET-only
+./scan.sh domain.com --cookie-file ~/.xs-cookie
+./scan.sh domain.com --quick                # 1 run saja, paling cepat
+./scan.sh domain.com --with-stored          # izinkan cek stored (submit probe ke form)
+./scan.sh domain.com --out /tmp/laporan --delay 0.5
+```
+
+Hasilnya ada di `~/xsscan-reports/<target>/<tanggal-jam>/`:
+
+```
+01-baseline.json   01-baseline.log     <- JSON + log tiap run
+02-deep.json       02-deep.log
+03-getonly.json    03-getonly.log
+summary.txt                            <- ringkasan gabungan, temuan duplikat dibuang
+```
+
+Exit code-nya sama logikanya dengan `xsscan`: `0` bersih/cuma LOW, `1` ada HIGH/MEDIUM,
+`2` gagal jalan (mis. target mati) — di kasus itu dia berhenti dan mencetak perintah
+`xsscan` manual untuk kamu jalankan sendiri. Default `--delay 0.25`; 3 run maksimal
+±900 request, jadi siapkan beberapa menit untuk situs nyata.
+
 ## Kalau hasilnya kosong
 
 `xsscan -d example.com` memang melaporkan 0 temuan — bukan karena tool-nya rusak, tapi
@@ -152,7 +180,7 @@ melaporkan jumlah pasangan dan dari mana asalnya. File yang tidak ada atau tidak
 ## Uji tool-nya
 
 ```bash
-./verify.sh            # SEMUA: deteksi (11 cek) + guardrail & kontrak (18 cek), exit 0/1
+./verify.sh            # SEMUA: deteksi (11 cek) + guardrail & kontrak (21 cek), exit 0/1
 ./selftest.sh          # hanya deteksi: nyalakan lab rentan lokal, scan, assert JSON
 python3 lab/vuln_lab.py 8099   # jalankan lab manual untuk eksperimen
 ```
@@ -171,6 +199,8 @@ python3 lab/vuln_lab.py 8099   # jalankan lab manual untuk eksperimen
   (`kind/severity/method/url/param/context/detail/evidence/line/hint`), finding DOM
   selalu punya nomor baris + perintah `curl | sed -n`, tidak ada duplikat, dan flag
   `--no-dom/--no-stored/--no-header-tests` benar-benar mematikan bagiannya
+- **batch runner**: `scan.sh --quick` menghasilkan `summary.txt` + JSON per run, dan
+  saat target mati dia berhenti dengan exit 2 sambil mencetak perintah manual
 
 `lab/vuln_lab.py` hanya listen di 127.0.0.1 dan sengaja rentan — jangan di-deploy.
 
