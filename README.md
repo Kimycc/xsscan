@@ -8,14 +8,18 @@ pada form (bisa dimatikan).
 ## Pasang
 
 ```bash
-# pasang di dua direktori PATH umum, plus alias pendek `xss`
-for d in /usr/local/bin /usr/bin; do
-  ln -sf /root/xsscan/xsscan.py "$d/xsscan"
-  ln -sf /root/xsscan/xsscan.py "$d/xss"
-done
-chmod 755 /root/xsscan/xsscan.py                      # harus bisa dibaca non-root
-hash -r                                               # buang cache command di shell lama
+cd /root/xsscan && ./install.sh     # symlink di container + launcher di Termux
+hash -r                            # buang cache command di shell lama
+xsscan --version
 ```
+
+`install.sh` menangani dua lingkungan sekaligus:
+
+* **container Debian (proot-distro)** — symlink `xsscan` + `xss` ke
+  `/usr/local/bin` dan `/usr/bin`, plus `~/.local/bin`.
+* **Termux host (Android)** — `/usr/local/bin` tidak ada di sana, jadi dibuat
+  wrapper di `$PREFIX/bin` yang menjalankan `proot-distro login debian -- /usr/local/bin/xsscan`.
+  Dari Termux pun command-nya tetap `xsscan -d domain.com`.
 
 Tidak butuh dependensi — Python 3.10+ stdlib saja.
 
@@ -42,8 +46,14 @@ python3 lab/vuln_lab.py 8099 &
 xsscan -d 127.0.0.1:8099 --authorized    # 4 HIGH + 1 MEDIUM, exit 1
 ```
 
-Kalau `xsscan` malah "command not found", PATH shell-mu tidak memuat `~/.local/bin` —
-pakai symlink `/usr/local/bin` di atas, atau panggil `/root/xsscan/xsscan.py` langsung.
+Kalau `xsscan` malah "command not found":
+
+1. `hash -r` dulu — bash menyimpan hasil "tidak ketemu" dan tidak mencarinya lagi.
+2. Masih gagal? Berarti shell-mu di **Termux host**, bukan di container. Cek
+   `echo $PATH` — kalau berisi `/data/data/com.termux/files/...` dan
+   `ls /usr/local/bin` bilang "No such file", jalankan `./install.sh` sekali lagi
+   (atau langsung `proot-distro login debian -- /usr/local/bin/xsscan --version`).
+3. Darurat, tanpa command apa pun: `proot-distro login debian -- python3 /root/xsscan/xsscan.py -d domain.com --authorized`.
 
 | Flag | Arti |
 | --- | --- |
